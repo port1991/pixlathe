@@ -1,5 +1,7 @@
 # pixlathe
 
+[![CI](https://github.com/port1991/pixlathe/actions/workflows/ci.yml/badge.svg)](https://github.com/port1991/pixlathe/actions/workflows/ci.yml)
+
 Resize, crop, rotate, flip, grayscale and convert images between PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA and TIFF, from one small command-line tool.
 
 pixlathe is an independent project by zatoshi.dev, built with the Blood programming language. It is not affiliated with or endorsed by the Blood project.
