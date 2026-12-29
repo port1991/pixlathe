@@ -1,0 +1,210 @@
+namespace pixlathe
+
+pub struct OpError {
+    pub msg: str
+}
+
+fn make(w: u32, h: u32, move pixels: Vec<u8>) -> image.Image {
+    image.Image { w: w, h: h, pixels: move pixels }
+}
+
+/// Crops a rectangle. Fails when the rectangle is empty or leaves the image.
+pub fn crop(src: image.Image, x: u32, y: u32, w: u32, h: u32) -> image.Image fails { OpError } {
+    if w == 0 || h == 0 { fail OpError { msg: "crop size must be at least 1x1" } }
+    if x.to_u64() + w.to_u64() > src.w.to_u64() || y.to_u64() + h.to_u64() > src.h.to_u64() {
+        fail OpError { msg: "crop ${w}x${h}+${x}+${y} is outside the ${src.w}x${src.h} image" }
+    }
+    let out: Vec<u8> = []
+    for row in 0..h.to_u64() {
+        let start = ((y.to_u64() + row) * src.w.to_u64() + x.to_u64()) * 4
+        let end = start + w.to_u64() * 4
+        for i in start..end { out.push(src.pixels[i]) }
+    }
+    make(w, h, out)
+}
+
+/// Flips horizontally when `horizontal` is true, otherwise vertically.
+pub fn flip(src: image.Image, horizontal: bool) -> image.Image {
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let out: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let sx = if horizontal { w - 1 - x } else { x }
+            let sy = if horizontal { y } else { h - 1 - y }
+            let i = (sy * w + sx) * 4
+            for c in 0..4 { out.push(src.pixels[i + c]) }
+        }
+    }
+    make(src.w, src.h, out)
+}
+
+/// Rotates clockwise by 90, 180 or 270 degrees.
+pub fn rotate(src: image.Image, degrees: u64) -> image.Image fails { OpError } {
+    if degrees == 0 || degrees == 360 { return src.clone() }
+    if degrees != 90 && degrees != 180 && degrees != 270 { fail OpError { msg: "rotate must be 90, 180 or 270" } }
+    let w = src.w.to_u64()
+    let h = src.h.to_u64()
+    let out: Vec<u8> = []
+    let swap = degrees != 180
+    let nw = if swap { h } else { w }
+    let nh = if swap { w } else { h }
+    for y in 0..nh {
+        for x in 0..nw {
+            let sx = if degrees == 90 { y } else if degrees == 180 { w - 1 - x } else { w - 1 - y }
+            let sy = if degrees == 90 { h - 1 - x } else if degrees == 180 { h - 1 - y } else { x }
+            let i = (sy * w + sx) * 4
+            for c in 0..4 { out.push(src.pixels[i + c]) }
+        }
+    }
+    make(nw.to_u32(), nh.to_u32(), out)
+}
+
+/// Converts to grayscale with Rec. 601 luma, keeping alpha.
+pub fn grayscale(src: image.Image) -> image.Image {
+    let px = src.pixels.clone()
+    let i = 0u64
+    while i + 3 < px.len() {
+        let r = px[i].to_u64()
+        let g = px[i + 1].to_u64()
+        let b = px[i + 2].to_u64()
+        let y = ((299 * r + 587 * g + 114 * b + 500) / 1000).to_u8()
+        px[i] = y
+        px[i + 1] = y
+        px[i + 2] = y
+        i += 4
+    }
+    make(src.w, src.h, px)
+}
+
+/// Inverts colors, keeping alpha.
+pub fn invert(src: image.Image) -> image.Image {
+    let px = src.pixels.clone()
+    let i = 0u64
+    while i + 3 < px.len() {
+        px[i] = 255 - px[i]
+        px[i + 1] = 255 - px[i + 1]
+        px[i + 2] = 255 - px[i + 2]
+        i += 4
+    }
+    make(src.w, src.h, px)
+}
+
+/// True when any pixel is not fully opaque.
+pub fn has_alpha(src: image.Image) -> bool {
+    let i = 3
+    while i < src.pixels.len() {
+        if src.pixels[i] != 255 { return true }
+        i += 4
+    }
+    false
+}
+
+/// Output size for a resize request. A zero width or height keeps the aspect ratio.
+pub fn target_size(sw: u32, sh: u32, w: u64, h: u64) -> (u32, u32) fails { OpError } {
+    if w == 0 && h == 0 { fail OpError { msg: "resize needs a width or a height" } }
+    let tw = if w == 0 { (h * sw.to_u64() + sh.to_u64() / 2) / sh.to_u64() } else { w }
+    let th = if h == 0 { (w * sh.to_u64() + sw.to_u64() / 2) / sw.to_u64() } else { h }
+    if tw == 0 || th == 0 { fail OpError { msg: "resize result would be empty" } }
+    if tw > 65535 || th > 65535 { fail OpError { msg: "resize result is too large" } }
+    (tw.to_u32(), th.to_u32())
+}
+
+/// Size that fits inside `max` while keeping the aspect ratio (never upscales unless `upscale`).
+pub fn fit_size(sw: u32, sh: u32, max: u64, upscale: bool) -> (u32, u32) {
+    let longest = if sw > sh { sw.to_u64() } else { sh.to_u64() }
+    if longest <= max && !upscale { return (sw, sh) }
+    let w = (sw.to_u64() * max + longest / 2) / longest
+    let h = (sh.to_u64() * max + longest / 2) / longest
+    (if w == 0 { 1u32 } else { w.to_u32() }, if h == 0 { 1u32 } else { h.to_u32() })
+}
+
+pub fn parse_filter(name: str) -> Option<image.Filter> {
+    if name == "nearest" { .Some(.Nearest) }
+    else if name == "box" { .Some(.Box) }
+    else if name == "bilinear" { .Some(.Bilinear) }
+    else if name == "hamming" { .Some(.Hamming) }
+    else if name == "bicubic" { .Some(.Bicubic) }
+    else if name == "lanczos" { .Some(.Lanczos) }
+    else { .None }
+}
+
+/// Format name for a file extension, or `.None`.
+pub fn format_for_ext(name: str) -> Option<str> {
+    let lower = lower_ascii(name)
+    if lower.ends_with(".png") { .Some("png") }
+    else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") { .Some("jpeg") }
+    else if lower.ends_with(".gif") { .Some("gif") }
+    else if lower.ends_with(".webp") { .Some("webp") }
+    else if lower.ends_with(".bmp") { .Some("bmp") }
+    else if lower.ends_with(".qoi") { .Some("qoi") }
+    else if lower.ends_with(".ppm") { .Some("ppm") }
+    else if lower.ends_with(".tga") { .Some("tga") }
+    else if lower.ends_with(".tif") || lower.ends_with(".tiff") { .Some("tiff") }
+    else { .None }
+}
+
+pub fn lower_ascii(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 65 && b <= 90 { out.push_scalar((b + 32).to_u32()) } else { out.push_scalar(b.to_u32()) }
+    }
+    out
+}
+
+pub fn format_name(f: image.Format) -> str {
+    match f {
+        .Png => "png",
+        .Jpeg => "jpeg",
+        .Gif => "gif",
+        .Webp => "webp",
+        .Bmp => "bmp",
+        .Qoi => "qoi",
+        .Ppm => "ppm",
+        .Tga => "tga",
+        .Tiff => "tiff",
+    }
+}
+
+/// Encodes an image in the named format.
+pub fn encode(src: image.Image, format: str, quality: u32) -> Vec<u8> fails { OpError } {
+    let img = if format == "jpeg" || format == "ppm" {
+        if has_alpha(src) { try { image.flatten_rgba(src, 0xffffff)? } catch { e => { fail OpError { msg: "cannot flatten transparency: ${e}" } } } } else { src }
+    } else { src }
+    let r: Result<Vec<u8>, image.Error> = if format == "png" { try { .Ok(image.png_encode(img)?) } catch { e => .Err(e) } }
+        else if format == "jpeg" { try { .Ok(image.jpeg_encode(img, quality)?) } catch { e => .Err(e) } }
+        else if format == "gif" { try { .Ok(image.gif_encode(img)?) } catch { e => .Err(e) } }
+        else if format == "webp" { try { .Ok(image.webp_encode(img)?) } catch { e => .Err(e) } }
+        else if format == "bmp" { try { .Ok(image.bmp_encode(img)?) } catch { e => .Err(e) } }
+        else if format == "qoi" { try { .Ok(image.qoi_encode(img)?) } catch { e => .Err(e) } }
+        else if format == "ppm" { try { .Ok(image.ppm_encode(img)?) } catch { e => .Err(e) } }
+        else if format == "tga" { try { .Ok(image.tga_encode(img)?) } catch { e => .Err(e) } }
+        else if format == "tiff" { try { .Ok(image.tiff_encode(img)?) } catch { e => .Err(e) } }
+        else { fail OpError { msg: "unknown output format '${format}'" } }
+    match r {
+        .Ok(b) => b,
+        .Err(e) => {
+            if format == "gif" {
+                fail OpError { msg: "cannot encode GIF (${e}): GIF needs at most 256 distinct colors and alpha of only 0 or 255; convert to PNG instead" }
+            }
+            fail OpError { msg: "cannot encode ${format}: ${e}" }
+        },
+    }
+}
+
+/// Reduces colors to a 6x6x6 cube (at most 216 colors) and alpha to 0 or 255, for GIF output.
+pub fn gif_quantize(src: image.Image) -> image.Image {
+    let px = src.pixels.clone()
+    let i = 0u64
+    while i + 3 < px.len() {
+        for c in 0..3 {
+            let v = px[i + c].to_u64()
+            let level = (v * 5 + 127) / 255
+            px[i + c] = ((level * 255 + 2) / 5).to_u8()
+        }
+        px[i + 3] = if px[i + 3] >= 128 { 255 } else { 0 }
+        i += 4
+    }
+    make(src.w, src.h, px)
+}

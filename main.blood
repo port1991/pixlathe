@@ -1,0 +1,277 @@
+namespace pixlathe
+
+pub const VERSION: str = "pixlathe 0.1.0"
+
+pub const USAGE: str = "usage: pixlathe [OPTIONS] INPUT [OUTPUT]\n       pixlathe [OPTIONS] --out-dir DIR INPUT...\n       pixlathe info INPUT...\n\nResize, crop, rotate, flip, grayscale and convert images.\nReads: PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA, TIFF. Writes: the same formats.\nUse - as INPUT to read standard input, and - as OUTPUT to write standard output.\n\nOperations (applied in this order: crop, rotate, flip, resize, grayscale, invert):\n      --crop X,Y,W,H        keep the W x H rectangle at (X, Y)\n      --rotate 90|180|270   rotate clockwise\n      --flip h|v|both       mirror horizontally, vertically or both\n      --resize WxH          resize; use 0 for one side to keep the aspect ratio (e.g. 800x0)\n      --fit N               fit inside an N x N box, keeping the aspect ratio (no upscaling)\n      --filter NAME         nearest, box, bilinear, hamming, bicubic, lanczos (default lanczos)\n      --grayscale           convert to grayscale\n      --invert              invert colors\n\nOutput:\n  -f, --format FMT          output format (default: from the output file extension, else PNG)\n  -q, --quality N           JPEG quality 1-100 (default 90)\n      --out-dir DIR         batch mode: write each result into DIR\n      --suffix TEXT         batch mode: add TEXT before the extension (default: none)\n\nOther:\n      info                  print format, size, alpha and byte size for each INPUT\n      --json                info output as JSON\n  -h, --help                show this help\n  -V, --version             show version\n\nExit codes: 0 ok, 1 image or processing error, 2 usage or I/O error.\n"
+
+pub struct Fault {
+    pub msg: str
+    pub code: u8
+}
+
+pub struct Cli {
+    pub info: bool
+    pub json: bool
+    pub crop: Option<(u32, u32, u32, u32)>
+    pub rotate: u64
+    pub flip_h: bool
+    pub flip_v: bool
+    pub resize: Option<(u64, u64)>
+    pub fit: Option<u64>
+    pub filter: image.Filter
+    pub gray: bool
+    pub invert: bool
+    pub format: Option<str>
+    pub quality: u32
+    pub out_dir: Option<str>
+    pub suffix: str
+    pub files: Vec<str>
+}
+
+fn parse_u32(s: str, what: str) -> u32 fails { Fault } {
+    let n = try { std.text.parse_u64(s)? } catch { std.Malformed { .. } | std.Overflow { .. } => { fail Fault { msg: "bad ${what} '${s}'", code: 2 } } }
+    if n > 4294967295 { fail Fault { msg: "${what} is too large", code: 2 } }
+    n.to_u32()
+}
+
+fn split_nums(s: str, sep: str) -> Vec<str> { s.split(sep) }
+
+pub fn parse_args(args: Vec<str>) -> Cli fails { Fault } {
+    let c = Cli { info: false, json: false, crop: .None, rotate: 0, flip_h: false, flip_v: false, resize: .None, fit: .None, filter: .Lanczos, gray: false, invert: false, format: .None, quality: 90, out_dir: .None, suffix: "", files: [] }
+    let i = 0
+    let only = false
+    while i < args.len() {
+        let a = args[i]
+        if !only && a == "--" {
+            only = true
+        } else if only || a == "-" || !a.starts_with("-") {
+            if !only && a == "info" && c.files.len() == 0 && !c.info && i == 0 { c.info = true } else { c.files.push(a.clone()) }
+        } else if a == "--json" {
+            c.json = true
+        } else if a == "--grayscale" || a == "--grey" || a == "--gray" {
+            c.gray = true
+        } else if a == "--invert" {
+            c.invert = true
+        } else if a == "--crop" || a == "--rotate" || a == "--flip" || a == "--resize" || a == "--fit" || a == "--filter" || a == "-f" || a == "--format" || a == "-q" || a == "--quality" || a == "--out-dir" || a == "--suffix" {
+            if i + 1 >= args.len() { fail Fault { msg: "${a} needs a value", code: 2 } }
+            i += 1
+            let v = args[i]
+            if a == "--crop" {
+                let p = split_nums(v, ",")
+                if p.len() != 4 { fail Fault { msg: "--crop needs X,Y,W,H", code: 2 } }
+                c.crop = .Some((parse_u32(p[0], "crop x")?, parse_u32(p[1], "crop y")?, parse_u32(p[2], "crop width")?, parse_u32(p[3], "crop height")?))
+            } else if a == "--rotate" {
+                let d = parse_u32(v, "rotation")?.to_u64()
+                if d != 90 && d != 180 && d != 270 && d != 0 { fail Fault { msg: "--rotate must be 90, 180 or 270", code: 2 } }
+                c.rotate = d
+            } else if a == "--flip" {
+                if v == "h" || v == "horizontal" { c.flip_h = true }
+                else if v == "v" || v == "vertical" { c.flip_v = true }
+                else if v == "both" { c.flip_h = true; c.flip_v = true }
+                else { fail Fault { msg: "--flip must be h, v or both", code: 2 } }
+            } else if a == "--resize" {
+                let p = split_nums(lower_ascii(v), "x")
+                if p.len() != 2 { fail Fault { msg: "--resize needs WxH, e.g. 800x600 or 800x0", code: 2 } }
+                c.resize = .Some((parse_u32(p[0], "width")?.to_u64(), parse_u32(p[1], "height")?.to_u64()))
+            } else if a == "--fit" {
+                let n = parse_u32(v, "fit size")?.to_u64()
+                if n == 0 { fail Fault { msg: "--fit must be at least 1", code: 2 } }
+                c.fit = .Some(n)
+            } else if a == "--filter" {
+                match parse_filter(lower_ascii(v)) {
+                    .Some(f) => { c.filter = f },
+                    .None => { fail Fault { msg: "unknown filter '${v}'", code: 2 } },
+                }
+            } else if a == "-f" || a == "--format" {
+                let f = lower_ascii(v)
+                let f2 = if f == "jpg" { "jpeg" } else if f == "tif" { "tiff" } else { f }
+                if format_for_ext(".${f2}") is .None { fail Fault { msg: "unknown format '${v}'", code: 2 } }
+                c.format = .Some(f2)
+            } else if a == "-q" || a == "--quality" {
+                let q = parse_u32(v, "quality")?
+                if q < 1 || q > 100 { fail Fault { msg: "--quality must be between 1 and 100", code: 2 } }
+                c.quality = q
+            } else if a == "--out-dir" {
+                c.out_dir = .Some(v.clone())
+            } else {
+                c.suffix = v.clone()
+            }
+        } else {
+            fail Fault { msg: "unknown option '${a}'", code: 2 }
+        }
+        i += 1
+    }
+    if c.resize is .Some(_) && c.fit is .Some(_) { fail Fault { msg: "use either --resize or --fit", code: 2 } }
+    c
+}
+
+fn read_bytes(name: str) -> Vec<u8> needs { std.sys.Stdio, std.sys.Fs } fails { Fault } {
+    if name == "-" {
+        let b = try { std.sys.Stdio.read_all_bytes(std.u64.MAX)? } catch { std.sys.IoError { .. } => { fail Fault { msg: "cannot read standard input", code: 2 } } }
+        std.bytes.Bytes.into_vec(b)
+    } else {
+        try { std.sys.Fs.read(name)? } catch { std.sys.IoError { .. } => { fail Fault { msg: "cannot read '${name}'", code: 2 } } }
+    }
+}
+
+fn image_error(name: str, e: image.Error) -> str {
+    match e {
+        .Malformed => "${name}: error: not a valid image (malformed data)",
+        .Unsupported => "${name}: error: unsupported image format or feature",
+        .PixelLimit { w, h } => "${name}: error: image ${w}x${h} is too large",
+    }
+}
+
+/// Applies the requested operations to a decoded image.
+pub fn transform(src: image.Image, c: Cli) -> image.Image fails { OpError } {
+    let img = src.clone()
+    if c.crop is .Some((x, y, w, h)) { img = crop(img, x, y, w, h)? }
+    if c.rotate != 0 { img = rotate(img, c.rotate)? }
+    if c.flip_h { img = flip(img, true) }
+    if c.flip_v { img = flip(img, false) }
+    if c.resize is .Some((w, h)) {
+        let (tw, th) = target_size(img.w, img.h, w, h)?
+        if tw != img.w || th != img.h {
+            img = try { image.resample(img, tw, th, c.filter)? } catch { e => { fail OpError { msg: "resize failed: ${e}" } } }
+        }
+    }
+    if c.fit is .Some(n) {
+        let (tw, th) = fit_size(img.w, img.h, n, false)
+        if tw != img.w || th != img.h {
+            img = try { image.resample(img, tw, th, c.filter)? } catch { e => { fail OpError { msg: "resize failed: ${e}" } } }
+        }
+    }
+    if c.gray { img = grayscale(img) }
+    if c.invert { img = invert(img) }
+    img.clone()
+}
+
+fn base_name(name: str) -> str {
+    let slash = try { Option.Some(name.rfind("/")?) } catch { std.NotFound { .. } => Option.None<u64> }
+    let start = if slash is .Some(p) { p + 1 } else { 0 }
+    name[start..name.len()].clone()
+}
+
+fn stem_of(name: str) -> str {
+    let b = base_name(name)
+    let dot = b.rfind(".") ?? b.len()
+    if dot == 0 { b } else { b[0..dot].clone() }
+}
+
+fn ext_for(format: str) -> str {
+    if format == "jpeg" { "jpg" } else if format == "tiff" { "tif" } else { format.clone() }
+}
+
+fn info_line(name: str, bytes: Vec<u8>, json: bool) -> str fails { Fault } {
+    let h = try { image.inspect(bytes, image.Caps.default())? } catch { e => { fail Fault { msg: image_error(name, e), code: 1 } } }
+    let img = try { image.decode(bytes, image.Caps.default())? } catch { e => { fail Fault { msg: image_error(name, e), code: 1 } } }
+    let alpha = has_alpha(img)
+    if json {
+        "{\"file\": ${std.json.encode(name)}, \"format\": \"${format_name(h.format)}\", \"width\": ${h.w}, \"height\": ${h.h}, \"channels\": ${h.channels}, \"alpha\": ${alpha}, \"bytes\": ${bytes.len()}}"
+    } else {
+        "${name}: ${format_name(h.format)}, ${h.w}x${h.h}, ${h.channels} channel(s), alpha: ${if alpha { "yes" } else { "no" }}, ${bytes.len()} bytes"
+    }
+}
+
+pub fn run(args: Vec<str>) -> u8 needs { std.sys.Stdio, std.sys.Fs } {
+    for a in args {
+        if a == "-h" || a == "--help" {
+            try { std.sys.Stdio.write_out(USAGE)? } catch { std.sys.IoError { .. } => { return 2 } }
+            return 0
+        }
+        if a == "-V" || a == "--version" {
+            try { std.sys.Stdio.write_out("${VERSION}\n")? } catch { std.sys.IoError { .. } => { return 2 } }
+            return 0
+        }
+    }
+    let c = try { parse_args(args)? } catch { f => { std.sys.Stdio.eprintln("pixlathe: ${f.msg}\nTry 'pixlathe --help'."); return f.code } }
+    if c.files.len() == 0 {
+        std.sys.Stdio.eprintln("pixlathe: no input file\nTry 'pixlathe --help'.")
+        return 2
+    }
+    let status = 0u8
+    if c.info {
+        let first = true
+        if c.json { try { std.sys.Stdio.write_out("[")? } catch { std.sys.IoError { .. } => { return 2 } } }
+        for name in c.files {
+            let line = try {
+                let bytes = read_bytes(name)?
+                info_line(name, bytes, c.json)?
+            } catch { f => {
+                std.sys.Stdio.eprintln("pixlathe: ${f.msg}")
+                if status == 0 || f.code == 2 { status = f.code }
+                continue
+            } }
+            try {
+                if c.json && !first { std.sys.Stdio.write_out(", ")? }
+                std.sys.Stdio.write_out("${line}\n")?
+            } catch { std.sys.IoError { .. } => { return 0 } }
+            first = false
+        }
+        if c.json { try { std.sys.Stdio.write_out("]\n")? } catch { std.sys.IoError { .. } => { return 0 } } }
+        return status
+    }
+
+    // processing
+    let batch = c.out_dir is .Some(_)
+    let inputs: Vec<str> = []
+    let output: Option<str> = .None
+    if batch {
+        inputs = c.files.clone()
+    } else {
+        if c.files.len() > 2 { std.sys.Stdio.eprintln("pixlathe: too many files; use --out-dir DIR for batch mode"); return 2 }
+        inputs.push(c.files[0].clone())
+        if c.files.len() == 2 { output = .Some(c.files[1].clone()) }
+    }
+    if batch {
+        if c.out_dir is .Some(dir) {
+            try { std.sys.Fs.make_dir_all(dir)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("pixlathe: cannot create '${dir}'"); return 2 } }
+        }
+    }
+    for name in inputs {
+        let bytes = try { read_bytes(name)? } catch { f => { std.sys.Stdio.eprintln("pixlathe: ${f.msg}"); if status == 0 || f.code == 2 { status = f.code }; continue } }
+        let decoded = try { image.decode(bytes, image.Caps.default())? } catch { e => { std.sys.Stdio.eprintln("pixlathe: ${image_error(name, e)}"); if status == 0 { status = 1 }; continue } }
+        let done = try { transform(decoded, c)? } catch { e => { std.sys.Stdio.eprintln("pixlathe: ${name}: ${e.msg}"); if status == 0 { status = 1 }; continue } }
+        let dest: Option<str> = if batch {
+            let fmt = c.format ?? (format_for_ext(name) ?? "png")
+            if c.out_dir is .Some(dir) { .Some(std.path.join(dir, "${stem_of(name)}${c.suffix}.${ext_for(fmt)}")) } else { .None }
+        } else {
+            output.clone()
+        }
+        let fmt = if c.format is .Some(f) { f } else {
+            match dest {
+                .Some(d) => if d == "-" { "png" } else { format_for_ext(d) ?? "png" },
+                .None => "png",
+            }
+        }
+        let encoded = try { encode(done, fmt, c.quality)? } catch { e => {
+            // GIF holds at most 256 colors: retry with a 216-color palette
+            let retry: Option<Vec<u8>> = if fmt == "gif" { try { Option.Some(encode(gif_quantize(done), fmt, c.quality)?) } catch { OpError { .. } => Option.None<Vec<u8>> } } else { Option.None }
+            if retry is .Some(bytes) {
+                std.sys.Stdio.eprintln("pixlathe: ${name}: note: reduced to 216 colors for GIF")
+                bytes
+            } else {
+                std.sys.Stdio.eprintln("pixlathe: ${name}: ${e.msg}")
+                if status == 0 { status = 1 }
+                continue
+            }
+        } }
+        match dest {
+            .Some(d) => {
+                if d == "-" {
+                    try { std.sys.Stdio.write_out(encoded)? } catch { std.sys.IoError { .. } => { return 0 } }
+                } else {
+                    try { std.sys.Fs.write(d, encoded)? } catch { std.sys.IoError { .. } => { std.sys.Stdio.eprintln("pixlathe: cannot write '${d}'"); return 2 } }
+                }
+            },
+            .None => {
+                try { std.sys.Stdio.write_out(encoded)? } catch { std.sys.IoError { .. } => { return 0 } }
+            },
+        }
+    }
+    status
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    run(std.os.args())
+}

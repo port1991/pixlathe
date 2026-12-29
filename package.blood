@@ -1,0 +1,6 @@
+Package {
+    name: "pixlathe"
+    version: "0.1.0"
+    entry: "pixlathe.main"
+    deps: [Dep { name: "image", source: .Blood }]
+}

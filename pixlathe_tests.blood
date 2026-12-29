@@ -1,0 +1,159 @@
+namespace pixlathe
+
+/// A w x h image whose pixels encode their coordinates: r = x, g = y, b = 7, a = 255.
+fn sample(w: u32, h: u32) -> image.Image {
+    let px: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            px.push(x.to_u8())
+            px.push(y.to_u8())
+            px.push(7)
+            px.push(255)
+        }
+    }
+    image.Image { w: w, h: h, pixels: px }
+}
+
+fn at(img: image.Image, x: u64, y: u64) -> (u8, u8) {
+    let i = (y * img.w.to_u64() + x) * 4
+    (img.pixels[i], img.pixels[i + 1])
+}
+
+fn cli() -> Cli {
+    Cli { info: false, json: false, crop: .None, rotate: 0, flip_h: false, flip_v: false, resize: .None, fit: .None, filter: .Lanczos, gray: false, invert: false, format: .None, quality: 90, out_dir: .None, suffix: "", files: [] }
+}
+
+test "crop keeps the requested rectangle" {
+    let c = crop(sample(6, 4), 2, 1, 3, 2)?
+    assert c.w == 3 && c.h == 2
+    assert at(c, 0, 0) == (2, 1)
+    assert at(c, 2, 1) == (4, 2)
+}
+
+test "crop rejects rectangles outside the image" {
+    assert (try { crop(sample(6, 4), 4, 0, 3, 1)?; false } catch { OpError { .. } => true })
+    assert (try { crop(sample(6, 4), 0, 0, 0, 1)?; false } catch { OpError { .. } => true })
+}
+
+test "horizontal and vertical flips" {
+    let h = flip(sample(4, 3), true)
+    assert at(h, 0, 0) == (3, 0)
+    let v = flip(sample(4, 3), false)
+    assert at(v, 0, 0) == (0, 2)
+}
+
+test "rotations move pixels clockwise" {
+    let s = sample(4, 3)
+    let r90 = rotate(s, 90)?
+    assert r90.w == 3 && r90.h == 4
+    assert at(r90, 2, 0) == (0, 0)
+    assert at(r90, 0, 0) == (0, 2)
+    let r180 = rotate(s, 180)?
+    assert r180.w == 4 && r180.h == 3
+    assert at(r180, 3, 2) == (0, 0)
+    let r270 = rotate(s, 270)?
+    assert r270.w == 3 && r270.h == 4
+    assert at(r270, 0, 3) == (0, 0)
+    let back = rotate(rotate(r90, 270)?, 0)?
+    assert back.pixels == s.pixels
+}
+
+test "rotate rejects other angles" {
+    assert (try { rotate(sample(2, 2), 45)?; false } catch { OpError { .. } => true })
+}
+
+test "grayscale makes channels equal and keeps alpha" {
+    let px: Vec<u8> = [255, 0, 0, 128, 0, 255, 0, 255]
+    let g = grayscale(image.Image { w: 2, h: 1, pixels: px })
+    assert g.pixels[0] == g.pixels[1] && g.pixels[1] == g.pixels[2]
+    assert g.pixels[0] == 76
+    assert g.pixels[3] == 128
+    assert g.pixels[4] == 150
+}
+
+test "invert flips colors and keeps alpha" {
+    let px: Vec<u8> = [10, 20, 30, 40]
+    let g = invert(image.Image { w: 1, h: 1, pixels: px })
+    assert g.pixels[0] == 245 && g.pixels[1] == 235 && g.pixels[2] == 225 && g.pixels[3] == 40
+}
+
+test "alpha detection" {
+    assert !has_alpha(sample(2, 2))
+    let px: Vec<u8> = [0, 0, 0, 0]
+    assert has_alpha(image.Image { w: 1, h: 1, pixels: px })
+}
+
+test "resize keeps aspect ratio when one side is zero" {
+    assert target_size(64, 48, 32, 0)? == (32, 24)
+    assert target_size(64, 48, 0, 24)? == (32, 24)
+    assert target_size(64, 48, 10, 10)? == (10, 10)
+    assert (try { target_size(64, 48, 0, 0)?; false } catch { OpError { .. } => true })
+}
+
+test "fit shrinks to the box and never upscales" {
+    assert fit_size(400, 200, 100, false) == (100, 50)
+    assert fit_size(200, 400, 100, false) == (50, 100)
+    assert fit_size(40, 20, 100, false) == (40, 20)
+    assert fit_size(1000, 3, 100, false) == (100, 1)
+}
+
+test "format detection from extensions" {
+    assert format_for_ext("a.PNG") == .Some("png")
+    assert format_for_ext("a.jpeg") == .Some("jpeg")
+    assert format_for_ext("dir.v2/photo.TIFF") == .Some("tiff")
+    assert format_for_ext("a.txt") is .None
+}
+
+test "encodes and decodes every output format" {
+    let s = sample(8, 6)
+    for f in ["png", "jpeg", "webp", "bmp", "qoi", "ppm", "tga", "tiff", "gif"] {
+        let bytes = encode(s, f, 90)?
+        let back = image.decode(bytes, image.Caps.default())?
+        assert back.w == 8 && back.h == 6
+    }
+    assert (try { encode(s, "xyz", 90)?; false } catch { OpError { .. } => true })
+}
+
+test "PNG round trip is lossless" {
+    let s = sample(8, 6)
+    let back = image.decode(encode(s, "png", 90)?, image.Caps.default())?
+    assert back.pixels == s.pixels
+}
+
+test "transparent pixels are flattened on white for JPEG" {
+    let px: Vec<u8> = [0, 0, 0, 0]
+    let bytes = encode(image.Image { w: 1, h: 1, pixels: px }, "jpeg", 100)?
+    let back = image.decode(bytes, image.Caps.default())?
+    assert back.pixels[0] > 250 && back.pixels[1] > 250 && back.pixels[2] > 250
+}
+
+test "GIF quantization limits colors" {
+    let q = gif_quantize(sample(16, 16))
+    let bytes = encode(q, "gif", 90)?
+    assert image.decode(bytes, image.Caps.default())?.w == 16
+}
+
+test "transform applies resize and grayscale" {
+    let c = Cli { resize: .Some((4, 0)), gray: true, ..cli() }
+    let out = transform(sample(8, 6), c)?
+    assert out.w == 4 && out.h == 3
+    assert out.pixels[0] == out.pixels[1] && out.pixels[1] == out.pixels[2]
+}
+
+test "parses options" {
+    let args: Vec<str> = ["--resize", "800x0", "--crop", "1,2,3,4", "--flip", "both", "-f", "jpg", "-q", "80", "in.png", "out.jpg"]
+    let c = parse_args(args)?
+    assert c.resize == .Some((800, 0))
+    assert c.crop == .Some((1, 2, 3, 4))
+    assert c.flip_h && c.flip_v
+    assert c.format == .Some("jpeg")
+    assert c.quality == 80
+    assert c.files.len() == 2
+    let info: Vec<str> = ["info", "--json", "a.png"]
+    let i = parse_args(info)?
+    assert i.info && i.json && i.files.len() == 1
+    let bad: Vec<str> = ["--rotate", "45", "a.png"]
+    assert (try { parse_args(bad)?; false } catch { Fault { .. } => true })
+    let both: Vec<str> = ["--resize", "2x2", "--fit", "3", "a.png"]
+    assert (try { parse_args(both)?; false } catch { Fault { .. } => true })
+}
